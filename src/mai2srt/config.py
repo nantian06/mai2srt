@@ -13,7 +13,15 @@ from pathlib import Path
 
 BASE_URL = "https://playground.microsoft.ai"
 CHAT_URL = f"{BASE_URL}/chat"
-MODEL_ID = "mai-transcribe-2"
+
+#: transcribe model ids to try, newest first. Microsoft rotated the model
+#: under the playground in 2026-12: MAI-Transcribe-2 -> MAI-Transcribe-2.5
+#: (playground id ``mai-transcribe-2-5``). A deployment may still serve the
+#: old ``mai-transcribe-2`` id, so we keep both and pin whichever the signed
+#: in account can actually use (client falls back on "model not available").
+MODEL_IDS = ("mai-transcribe-2-5", "mai-transcribe-2")
+#: the default/preferred id; kept for callers that want a single value.
+MODEL_ID = MODEL_IDS[0]
 
 #: playground hard limits (M0-verified from the site's own config; the
 #: site's picker gates the FILE, i.e. RAW bytes -- a live website test

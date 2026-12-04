@@ -29,7 +29,7 @@ from pathlib import Path
 from playwright.async_api import Page
 
 from ..config import (
-    BASE_URL, MAX_UPLOAD_BYTES, MODEL_ID, RETRY_BACKOFF_S, UPLOAD_ATTEMPTS,
+    BASE_URL, MAX_UPLOAD_BYTES, MODEL_IDS, RETRY_BACKOFF_S, UPLOAD_ATTEMPTS,
 )
 
 log = logging.getLogger("mai2srt.client")
@@ -67,6 +67,58 @@ def is_biometric_rejection(msg: str) -> bool:
     return "biometric-consent-required" in msg
 
 
+class ModelUnavailable(TranscribeError):
+    """The playground rejected the configured model id as not available.
+
+    Microsoft rotates the transcribe model behind the playground without
+    notice (MAI-Transcribe-2 -> 2.5 on 2026-12-03). ``conversations.create``
+    then answers HTTP 403 ``{"code":-32003,"message":"This model is not
+    available"}``. ``transcribe_file`` catches this, advances to the next id
+    in :data:`config.MODEL_IDS`, and retries; the working id is pinned for
+    the rest of the process.
+    """
+
+    def __init__(self, model: str, detail: str):
+        super().__init__(detail)
+        self.model = model
+
+
+#: substrings that mark the "model id no longer served" rejection. The
+#: ``-32003`` machine code is the stable marker; the message text is a
+#: human-readable fallback in case the code is renumbered.
+_MODEL_UNAVAILABLE_MARKERS = ("This model is not available", "-32003")
+
+#: index into MODEL_IDS of the model currently believed usable. Starts at the
+#: preferred (newest) id; _advance_model() moves it forward on a rejection.
+#: Process-wide so a batch pins the working id for all subsequent chunks/files.
+_model_index = 0
+
+
+def _model_id() -> str:
+    """The model id every request should carry right now."""
+    return MODEL_IDS[_model_index]
+
+
+def _advance_model() -> str | None:
+    """Move to the next candidate id; return it, or None when exhausted."""
+    global _model_index
+    if _model_index + 1 < len(MODEL_IDS):
+        _model_index += 1
+        return MODEL_IDS[_model_index]
+    return None
+
+
+def _reset_model() -> None:
+    """Restore the preferred id (used by tests)."""
+    global _model_index
+    _model_index = 0
+
+
+def is_model_unavailable(msg: str) -> bool:
+    """True when an _upload_once error is the model-id rejection."""
+    return any(m in msg for m in _MODEL_UNAVAILABLE_MARKERS)
+
+
 @dataclass
 class UploadResult:
     rich: dict
@@ -83,14 +135,14 @@ class UploadResult:
 # --------------------------------------------------------------------------
 
 def _create_body(title: str) -> dict:
-    return {"0": {"title": title, "modelId": MODEL_ID}}
+    return {"0": {"title": title, "modelId": _model_id()}}
 
 
 def _add_body(conversation_id: str, audio_b64: str, mime: str,
               name: str) -> dict:
     return {"0": {
         "conversationId": conversation_id,
-        "modelId": MODEL_ID,
+        "modelId": _model_id(),
         "audioBase64": audio_b64,
         "audioMimeType": mime,
         "audioFileName": name,
@@ -105,7 +157,7 @@ def _stream_body(conversation_id: str, pending_model_message_id: str,
     # --no-diarize used to send {} and still got 2 speakers back)
     return {
         "conversationId": conversation_id,
-        "modelId": MODEL_ID,
+        "modelId": _model_id(),
         "pendingModelMessageId": pending_model_message_id,
         "isFirstMessage": True,
         "transcribeOptions": {"diarize": diarize},
@@ -363,10 +415,16 @@ async def _upload_once(page: Page, audio: Path, mime: str, *,
     create = res1.get("create") or {}
     add = res1.get("add") or {}
     if stage != "ready":
-        raise TranscribeError(
+        detail = (
             f"stage={stage} create={create.get('status')} "
             f"create_body={str(create.get('text'))[:200]} "
             f"add={add.get('status')} add_body={str(add.get('text'))[:300]}")
+        if is_model_unavailable(detail):
+            # the id we sent is retired/renamed server-side; let the retry
+            # loop swap in the next candidate instead of treating it as a
+            # generic (and pointless-to-retry) failure
+            raise ModelUnavailable(_model_id(), detail)
+        raise TranscribeError(detail)
     conv_id = res1.get("convId")
 
     add_json = json.loads(add.get("text") or "{}")
@@ -450,6 +508,20 @@ async def transcribe_file(page: Page, audio: Path, mime: str, *,
         try:
             return await _upload_once(page, audio, mime,
                                       diarize=diarize, keep=keep, title=title)
+        except ModelUnavailable as e:
+            # model id retired server-side: switch to the next candidate and
+            # retry this file immediately. The switch counts as an attempt so
+            # a finite UPLOAD_ATTEMPTS bounds the number of id probes.
+            last = e
+            log.warning("model %s unavailable: %s", e.model, str(e)[:200])
+            nxt = _advance_model()
+            if nxt is not None:
+                log.info("switching playground model %s -> %s and retrying",
+                         e.model, nxt)
+                continue
+            raise TranscribeError(
+                "all configured playground models are unavailable "
+                f"({', '.join(MODEL_IDS)}): {str(e)[:300]}") from e
         except TranscribeError as e:
             last = e
             msg = str(e)
